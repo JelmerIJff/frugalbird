@@ -35,8 +35,8 @@ Daelder was called Frugalbird until version 0.1.0. Already installed it? [Your i
 - **Reports**: VAT return per box (*rubriek*) with drill-down, profit and loss, balance sheet, trial balance, open items.
 - **Closing**: VAT quarters and financial years are locked in the database, not only in the interface. For a *bv*, a draft
   that divides the result over reserves and dividend after the shareholders' decision.
-- **Moving in and out**: import a Moneybird audit file (XAF 3.2 or 4.0), export every table as CSV and all documents
-  as a zip.
+- **Moving in and out**: import a Moneybird audit file (XAF 3.2 or 4.0), export every table as CSV, all documents
+  as a zip, and an audit file (XAF 4.0) per financial year.
 - **Access for others**: invite your bookkeeper with a link, to do everything, to prepare drafts or only to look. Change or
   take back the access at any time, and see who did what.
 - **MCP server**: the same use cases as the interface, over OAuth, for Claude or another MCP client. Closing periods,

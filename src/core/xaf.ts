@@ -1,6 +1,7 @@
 import { type JournalLineDraft, validateJournalLines } from './journal';
 import { DEFAULT_LEGAL_FORM, type LegalFormProfile, equityCodes, otherCodes, legalFormProfile } from './legal-form-profiles';
 import { type Cents, formatEuro } from './money';
+import { SHARED_CHART } from './ledger-chart';
 import { type AccountType, type SystemRole } from './seed-data';
 import { type Rubric, type VatCodeDef, vatOnBase } from './vat';
 import { type XmlElement, XmlError, child, children, parseXml, textAt } from './xml';
@@ -16,6 +17,13 @@ import { type XmlElement, XmlError, child, children, parseXml, textAt } from './
 export class XafError extends Error {}
 
 export type XafVersion = '3.2' | '4.0';
+
+/** The software name in the auditfiles that this app writes itself (auditfile.ts). */
+export const OWN_SOFTWARE = 'Daelder';
+/** Its journals with invoices and purchase documents, and the one with year closings and their counter entries. */
+export const OWN_DOCUMENT_JOURNALS = ['VERKOOP', 'INKOOP'] as const;
+export const OWN_CLOSING_JOURNAL = 'JAARAFSLUITING';
+const isOwnFile = (file: Partial<Pick<XafFile, 'header'>>) => file.header?.softwareDesc === OWN_SOFTWARE;
 
 export interface XafHeader {
   fiscalYear: number;
@@ -96,6 +104,8 @@ export interface XafLine {
   /** Debit positive, credit negative. */
   amountCents: Cents;
   custSupId: string | null;
+  /** Number of the invoice that the line is about. Only read from a file of this app, where its meaning is known (B137). */
+  invRef?: string | null;
   vat: XafLineVat[];
 }
 
@@ -392,7 +402,7 @@ export function parseXaf(input: string | Uint8Array): XafFile {
         });
         const amountCents = signed(parseXafAmount(textAt(l, 'amnt'), lw), textAt(l, 'amntTp'), lw);
         allAmounts.push(amountCents);
-        return { nr: shortText(l, 'nr'), accountId, docRef: shortText(l, 'docRef'), effDate: optionalDate(l, 'effDate', lw), description: shortText(l, 'desc'), amountCents, custSupId, vat };
+        return { nr: shortText(l, 'nr'), accountId, docRef: shortText(l, 'docRef'), effDate: optionalDate(l, 'effDate', lw), description: shortText(l, 'desc'), amountCents, custSupId, ...(isOwnFile({ header }) ? { invRef: shortText(l, 'invRef') } : {}), vat };
       });
       if (lines.length === 0) throw new XafError(`${what} heeft geen regels`);
       const sum = lines.reduce((a, l) => a + BigInt(l.amountCents), 0n);
@@ -555,6 +565,38 @@ function ruleFor(rules: readonly (readonly [string, string])[], rgs: string | nu
 }
 
 /**
+ * An account of a file that this app wrote (B137): the account here with the same code, or a new one when the
+ * chart does not have the code. Null when the code means something else here, such as equity of another legal form.
+ */
+function ownAccount(a: XafLedgerAccount, chart: readonly ChartAccount[], byCode: ReadonlyMap<string, ChartAccount>, balance: () => bigint): AccountSuggestion | null {
+  const here = byCode.get(a.id);
+  const isResult = a.kind === 'profit_loss';
+  const sameKind = (type: AccountType) => (type === 'revenue' || type === 'expense') === isResult;
+  if (!here) {
+    // XAF only tells balance sheet from result. The numbering of our chart tells equity (05), revenue (8) and
+    // expenses apart; between an asset and a liability the balance decides.
+    const near = new Set(chart.filter((c) => c.code.slice(0, 2) === a.id.slice(0, 2)).map((c) => c.type));
+    const [type] = near;
+    const credit = balance() < 0n;
+    const byBalance: AccountType = isResult ? (credit ? 'revenue' : 'expense') : credit ? 'liability' : 'asset';
+    return { kind: 'new', code: a.id, name: a.description.slice(0, 200), type: near.size === 1 && type && sameKind(type) && type !== 'asset' && type !== 'liability' ? type : byBalance };
+  }
+  if (!sameKind(here.type) || here.bankAccount) return null;
+  return here.name === a.description || FIXED_CODES.has(here.code) ? { kind: 'existing', code: here.code } : null;
+}
+
+/** Accounts with a role that every legal form has: the code says enough, also after renaming. */
+const FIXED_CODES: ReadonlySet<string> = new Set(SHARED_CHART.filter((a) => a.systemRole).map((a) => a.code));
+
+/** The balance of an account without the year closings, which make every result account zero. */
+function balanceBeforeClosing(file: XafFile, accountId: string): bigint {
+  let sum = 0n;
+  for (const l of file.opening?.lines ?? []) if (l.accountId === accountId) sum += BigInt(l.amountCents);
+  for (const t of file.transactions) if (t.journalId !== OWN_CLOSING_JOURNAL) for (const l of t.lines) if (l.accountId === accountId) sum += BigInt(l.amountCents);
+  return sum;
+}
+
+/**
  * Suggests a target for every used account: an account of the chart by RGS code or name, and for
  * each bank account its own ledger account (the first one 1000, the next new ones 1010, 1020, ...).
  * Anything else becomes a new account with the XAF code and description.
@@ -586,6 +628,13 @@ export function suggestAccountMapping(file: XafFile, chart: readonly ChartAccoun
   for (const a of file.accounts) {
     const nameRules = [...inChart(profile.xafEquity.names), ...otherNames.filter(([, code]) => isResult(code) === (a.kind === 'profit_loss')), ...NAME_RULES];
     if (!used.has(a.id)) continue;
+    if (isOwnFile(file)) {
+      const own = ownAccount(a, chart, byCode, () => balanceBeforeClosing(file, a.id));
+      if (own) {
+        out.set(a.id, own.kind === 'new' ? { ...own, code: newCode(own.code) } : own);
+        continue;
+      }
+    }
     if (a.rgsCode?.startsWith('BLimBan')) {
       const bank = byCode.get('1000');
       if (!bankUsed && bank && bank.type === 'asset' && !bank.systemRole && !bank.bankAccount) {
@@ -675,6 +724,13 @@ export function suggestVatCodeMapping(file: XafFile, codes: readonly VatCodeDef[
     const rates = used.get(v.id)!.rates;
     const rate = rates.length === 1 ? rates[0]! : descRate ? Math.round(Number(descRate.replace(',', '.')) * 100) : null;
     const rubrics = [...new Set(v.rubrics)];
+    if (isOwnFile(file)) {
+      const own = codes.find((d) => d.code === v.id && sameSet(rubricsOfCode(d), rubrics) && rates.every((r) => r === d.rateBps));
+      if (own) {
+        out.set(v.id, own.code);
+        continue;
+      }
+    }
     if (rubrics.length === 0) {
       out.set(v.id, null);
       continue;
@@ -1031,6 +1087,7 @@ const byDate = (a: { date: string; order: number }, b: { date: string; order: nu
  * note counts as a payment). What a relation paid beyond everything stays unallocated. An opening
  * balance on the wrong side (a debit on creditors: a prepayment or credit note open at the start)
  * is not a document: it stays unallocated, without relation (B53).
+ * A file of this app does say which document a line is about (invRef, B137). That goes first.
  */
 export function deriveOpenItems(file: XafFile, mapping: ImportMapping): OpenItemsResult {
   const items: XafOpenItem[] = [];
@@ -1075,12 +1132,41 @@ export function deriveOpenItems(file: XafFile, mapping: ImportMapping): OpenItem
       p.left -= amount;
       doc.payments.push({ lineKey: p.key, amount: -amount * sign });
     };
+    // 0. The document that the line names. Not in the file: it is of an earlier year, so in the opening balance.
+    const named = new Map<string, Doc[]>();
+    const nameOf = (key: string, contact: string) => {
+      const { t, j } = where.get(key)!;
+      const invRef = t.lines[j]!.invRef;
+      return invRef ? JSON.stringify([contact, invRef]) : null;
+    };
+    for (const d of docs) {
+      const name = nameOf(d.ref, d.contact);
+      if (name) named.set(name, [...(named.get(name) ?? []), d]);
+    }
+    const isDocument = (key: string) => (OWN_DOCUMENT_JOURNALS as readonly string[]).includes(where.get(key)!.t.journalId);
+    // A payment that was taken back is settled by another payment first; what stays open is the document itself.
+    for (const list of named.values()) list.sort((a, b) => Number(isDocument(a.ref)) - Number(isDocument(b.ref)));
+    for (const p of payments) {
+      const name = nameOf(p.key, p.contact);
+      if (!name) continue;
+      const same = named.get(name) ?? [];
+      // Suppliers do reuse numbers: first the document of exactly this amount.
+      const exactly = same.find((d) => d.remaining === p.left);
+      if (exactly) pay(p, exactly, p.left);
+      for (const d of same) pay(p, d, p.left < d.remaining ? p.left : d.remaining);
+      if (!isDocument(p.key) && !same.some((d) => isDocument(d.ref))) pay(p, opening, p.left < opening.remaining ? p.left : opening.remaining);
+      // The rest is of nobody, as in the books it came from. A credit note does count for other documents (B35).
+      if (p.left > 0n && !isDocument(p.key)) {
+        unallocated.push({ side, contactRef: p.contact || null, amountCents: Number(-p.left * sign) });
+        p.left = 0n;
+      }
+    }
     // Queues in date order, so that a file with many documents of one relation stays quick to read.
     const exact = queues(docs, (d) => `${d.remaining} ${d.contact}`);
     // 1. Exact amounts: the oldest unpaid document on or before the payment; else the nearest later one.
     // Both are the first unpaid one: when that is later than the payment, so are all others.
     for (const p of payments) {
-      const doc = exact.get(`${p.left} ${p.contact}`)?.next();
+      const doc = p.left > 0n ? exact.get(`${p.left} ${p.contact}`)?.next() : undefined;
       if (doc) pay(p, doc, p.left);
     }
     const open = queues(docs, (d) => d.contact);

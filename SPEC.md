@@ -63,7 +63,8 @@ zijn zonder dat de gebruiker journaalposten hoeft te begrijpen.
 8. Rapporten per periode: btw-overzicht per rubriek met drill-down naar de
    onderliggende boekingen, winst-en-verliesrekening, balans, openstaande posten,
    grootboekkaart per rekening.
-9. Export: alle tabellen als CSV, alle documenten als zip, jaaroverzicht als pdf.
+9. Export: alle tabellen als CSV, alle documenten als zip, jaaroverzicht als pdf,
+   auditfile (XAF 4.0) per boekjaar.
 10. Dashboard: te betalen/te ontvangen btw dit kwartaal, onverwerkte transacties,
     bonnen zonder transactie, openstaande facturen.
 11. Periode afsluiten (kwartaal na aangifte, jaar na jaarafsluiting). Bij een bv daarna de

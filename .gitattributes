@@ -1,0 +1,2 @@
+# The official XSD keeps its CRLF line endings, so that its checksum stays that of the published file.
+tests/fixtures/xaf/xsd/*.xsd -text

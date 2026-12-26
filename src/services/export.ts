@@ -11,19 +11,20 @@ import { consume } from '@/lib/rate-limit';
 import { signDocumentUrl } from '@/lib/signed-url';
 import { getStorage } from '@/lib/storage';
 import { createZip, type ZipEntry } from '@/lib/zip';
+import { auditfileName, buildAdministrationAuditfile } from './auditfile';
 import { type Ctx, ServiceError } from './context';
 import { documentWithUrlSchema, storeDocument } from './documents';
 import { getYearOverview, todayInNetherlands } from './reports';
 import { mutate, parseInput, read, requirePermission } from './run';
 
 /**
- * Export (SPEC.md 9): every table of schema public as CSV, all documents as a zip, and the year
- * overview as PDF. The file is stored as a document of kind 'export' and returned with a download URL
+ * Export (SPEC.md 9): every table of schema public as CSV, all documents as a zip, the year
+ * overview as PDF, and the auditfile (XAF 4.0) of a fiscal year. The file is stored as a document of kind 'export' and returned with a download URL
  * that is valid for five minutes (PLAN.md 8). Everything is read as the app role inside the tenant
  * transaction, so RLS limits it to the active administration.
  */
 
-export const EXPORT_KINDS = ['tables_csv', 'documents_zip', 'year_overview_pdf'] as const;
+export const EXPORT_KINDS = ['tables_csv', 'documents_zip', 'year_overview_pdf', 'auditfile_xaf'] as const;
 export type ExportKind = (typeof EXPORT_KINDS)[number];
 
 export const requestExportInput = z
@@ -33,11 +34,13 @@ export const requestExportInput = z
     idempotencyKey: z.string().min(1).max(200).optional(),
   })
   .strict()
-  .refine((v) => v.kind !== 'year_overview_pdf' || v.year !== undefined, { message: 'Een jaaroverzicht heeft een jaar nodig.', path: ['year'] });
+  .refine((v) => v.kind !== 'year_overview_pdf' || v.year !== undefined, { message: 'Een jaaroverzicht heeft een jaar nodig.', path: ['year'] })
+  .refine((v) => v.kind !== 'auditfile_xaf' || v.year !== undefined, { message: 'Een auditfile heeft een boekjaar nodig.', path: ['year'] });
 
 export const exportResultSchema = documentWithUrlSchema.extend({
   exportKind: z.enum(EXPORT_KINDS),
-  fileCount: z.number().int().describe('Aantal bestanden in de zip (1 bij een pdf).'),
+  fileCount: z.number().int().describe('Aantal bestanden in de zip (1 bij een pdf of auditfile).'),
+  notices: z.array(z.string()).optional().describe('Alleen bij auditfile_xaf: wat je over dit bestand moet weten, bijvoorbeeld dat het jaar nog niet is afgesloten.'),
 });
 export type ExportResult = z.infer<typeof exportResultSchema>;
 
@@ -149,19 +152,22 @@ export async function requestExport(ctx: Ctx, input: z.input<typeof requestExpor
   if (q.kind === 'documents_zip') prepared = { files: await documentsZip(ctx) };
   if (q.kind === 'year_overview_pdf') prepared = { pdf: await renderYearOverviewPdf(ctx, q.year!) };
   const stored = await mutate(ctx, { action: 'export.request', entityType: 'document', input: q, idempotencyKey: key }, async (tx) => {
-    let file: { filename: string; mimeType: string; bytes: Uint8Array; count: number };
+    let file: { filename: string; mimeType: string; bytes: Uint8Array; count: number; notices?: string[] };
     if (q.kind === 'tables_csv') {
       const files = await tablesCsv(tx);
       file = { filename: `daelder-tabellen-${today}.zip`, mimeType: ZIP, bytes: createZip(files), count: files.length };
     } else if (q.kind === 'documents_zip') {
       const files = prepared.files!;
       file = { filename: `daelder-documenten-${today}.zip`, mimeType: ZIP, bytes: createZip(files), count: files.length };
+    } else if (q.kind === 'auditfile_xaf') {
+      const { xml, notices } = await buildAdministrationAuditfile(tx, ctx, q.year!);
+      file = { filename: auditfileName(q.year!), mimeType: 'application/xml', bytes: Buffer.from(xml, 'utf8'), count: 1, notices };
     } else {
       file = { filename: `daelder-jaaroverzicht-${q.year}.pdf`, mimeType: 'application/pdf', bytes: prepared.pdf!, count: 1 };
     }
     const doc = await storeDocument(tx, ctx, { kind: 'export', filename: file.filename, mimeType: file.mimeType, bytes: file.bytes });
-    return { result: { doc, count: file.count }, entityId: doc.id, summary: { exportKind: q.kind, year: q.year ?? null, sizeBytes: doc.sizeBytes, fileCount: file.count } };
+    return { result: { doc, count: file.count, ...(file.notices ? { notices: file.notices } : {}) }, entityId: doc.id, summary: { exportKind: q.kind, year: q.year ?? null, sizeBytes: doc.sizeBytes, fileCount: file.count } };
   });
   const signed = signDocumentUrl({ administrationId: ctx.administrationId, userId: ctx.userId, documentId: stored.doc.id, clientId: ctx.clientId });
-  return { ...stored.doc, downloadUrl: signed.url, downloadUrlExpiresAt: signed.expiresAt, exportKind: q.kind, fileCount: stored.count };
+  return { ...stored.doc, downloadUrl: signed.url, downloadUrlExpiresAt: signed.expiresAt, exportKind: q.kind, fileCount: stored.count, ...(stored.notices ? { notices: stored.notices } : {}) };
 }

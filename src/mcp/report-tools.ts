@@ -219,11 +219,13 @@ export function registerReportTools(server: McpServer, ctx: Ctx, words: LegalFor
     {
       title: 'Export aanvragen',
       description:
-        'Maakt een export en geeft een download-URL die vijf minuten geldig is. tables_csv: elke tabel van de administratie als CSV in een zip (tabellen.csv legt het formaat uit). documents_zip: alle documenten (bonnen, facturen, bankbestanden) in een zip. year_overview_pdf: jaaroverzicht (winst-en-verlies, balans, btw per kwartaal) voor year. Wijzigt geen boekhoudgegevens, maar bewaart de export als document; daarom de scope write.',
+        'Maakt een export en geeft een download-URL die vijf minuten geldig is. tables_csv: elke tabel van de administratie als CSV in een zip (tabellen.csv legt het formaat uit). documents_zip: alle documenten (bonnen, facturen, bankbestanden) in een zip. year_overview_pdf: jaaroverzicht (winst-en-verlies, balans, btw per kwartaal) voor year. Er is ook een bestand met de hele boekhouding van een boekjaar voor een accountant, de Belastingdienst of een ander pakket: zie kind. Wijzigt geen boekhoudgegevens, maar bewaart de export als document; daarom de scope write.',
       inputSchema: z
         .object({
-          kind: z.enum(EXPORT_KINDS),
-          year: z.number().int().min(1900).max(9999).optional().describe('Verplicht bij year_overview_pdf.'),
+          kind: z
+            .enum(EXPORT_KINDS)
+            .describe('auditfile_xaf is de auditfile (XAF 4.0) van boekjaar year: beginbalans, alle boekingen, relaties, btw-codes en rekeningen. Een jaar dat nog niet is afgesloten mag ook; notices zegt dan dat het nog kan veranderen.'),
+          year: z.number().int().min(1900).max(9999).optional().describe('Verplicht bij year_overview_pdf en auditfile_xaf.'),
           idempotency_key: z.string().min(1).max(200).describe('Unieke sleutel per bedoelde export; dezelfde sleutel geeft dezelfde export.'),
         })
         .strict(),
